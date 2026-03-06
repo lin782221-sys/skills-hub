@@ -13,7 +13,7 @@ Endpoints:
 """
 
 import json, pathlib, subprocess, sys, threading, argparse, datetime, logging, re, os, shutil, time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
@@ -59,6 +59,8 @@ def _resolve_openclaw_bin():
 
 PYTHON_BIN = sys.executable or shutil.which("python") or "python"
 OPENCLAW_BIN = _resolve_openclaw_bin()
+
+_GATEWAY_PROBE_CACHE = {"at": 0.0, "ok": False}
 
 # 静态资源 MIME 类型
 _MIME_TYPES = {
@@ -904,27 +906,44 @@ _AGENT_DEPTS = [
 
 
 def _check_gateway_alive():
-    """检测 Gateway 是否可用（带重试，避免瞬时误报）。"""
-    return _check_gateway_probe(retries=3, interval_sec=1.0)
+    """检测 Gateway 是否可用（快速探测，避免接口阻塞）。"""
+    if _check_gateway_probe(retries=1, interval_sec=0.0):
+        return True
+    try:
+        import socket
+
+        with socket.create_connection(("127.0.0.1", 18789), timeout=0.6):
+            return True
+    except Exception:
+        return False
 
 
 def _check_gateway_probe(retries=1, interval_sec=0.0):
     """检测 Gateway probe（复用 CLI 诊断能力，支持重试）。"""
+    now_ts = time.time()
+    cache_ttl = 5.0
+    if now_ts - _GATEWAY_PROBE_CACHE["at"] <= cache_ttl:
+        return bool(_GATEWAY_PROBE_CACHE["ok"])
+
     for i in range(max(1, int(retries))):
         try:
             result = subprocess.run(
                 [OPENCLAW_BIN, "gateway", "probe"],
                 capture_output=True,
                 text=True,
-                timeout=8,
+                timeout=2,
             )
             output = (result.stdout or "") + "\n" + (result.stderr or "")
             if "Reachable: yes" in output and "RPC: ok" in output:
+                _GATEWAY_PROBE_CACHE["at"] = time.time()
+                _GATEWAY_PROBE_CACHE["ok"] = True
                 return True
         except Exception:
             pass
         if i < retries - 1 and interval_sec > 0:
             time.sleep(interval_sec)
+    _GATEWAY_PROBE_CACHE["at"] = time.time()
+    _GATEWAY_PROBE_CACHE["ok"] = False
     return False
 
 
@@ -987,8 +1006,8 @@ def get_agents_status():
     - hasWorkspace: 工作空间是否存在
     - processAlive: 是否有进程在运行
     """
-    gateway_alive = _check_gateway_alive()
-    gateway_probe = gateway_alive
+    gateway_probe = _check_gateway_probe(retries=1)
+    gateway_alive = gateway_probe or _check_gateway_alive()
 
     agents = []
     seen_ids = set()
@@ -1061,9 +1080,62 @@ def get_agents_status():
             "probe": gateway_probe,
             "status": "🟢 运行中"
             if gateway_probe
-            else ("🟡 进程在但无响应" if gateway_alive else "🔴 未启动"),
+            else ("🟢 运行中（探针超时）" if gateway_alive else "🔴 未启动"),
         },
         "agents": agents,
+        "checkedAt": now_iso(),
+    }
+
+
+def get_system_check():
+    """返回可读的一体化系统健康检查结果。"""
+    checks = {}
+
+    checks["data_dir"] = {
+        "ok": DATA.is_dir(),
+        "message": "data 目录可访问" if DATA.is_dir() else "data 目录不存在",
+    }
+
+    tasks_ok = (DATA / "tasks_source.json").exists()
+    checks["tasks_source"] = {
+        "ok": tasks_ok,
+        "message": "tasks_source.json 存在" if tasks_ok else "tasks_source.json 不存在",
+    }
+
+    gateway_ok = _check_gateway_probe(retries=1)
+    checks["gateway_rpc"] = {
+        "ok": gateway_ok,
+        "message": "Gateway RPC 正常" if gateway_ok else "Gateway RPC 不可用",
+    }
+
+    files = {
+        "live_status": DATA / "live_status.json",
+        "agent_config": DATA / "agent_config.json",
+        "officials_stats": DATA / "officials_stats.json",
+    }
+    file_details = {}
+    for key, fp in files.items():
+        exists = fp.exists()
+        file_details[key] = {"ok": exists, "path": str(fp)}
+    checks["dashboard_data_files"] = {
+        "ok": all(v.get("ok") for v in file_details.values()),
+        "details": file_details,
+    }
+
+    core_ok = (
+        checks["data_dir"]["ok"]
+        and checks["tasks_source"]["ok"]
+        and checks["dashboard_data_files"]["ok"]
+    )
+    overall_ok = core_ok
+    status = "ready" if overall_ok else "degraded"
+    if overall_ok and not checks["gateway_rpc"]["ok"]:
+        status = "ready-with-warning"
+    return {
+        "ok": True,
+        "ready": overall_ok,
+        "status": status,
+        "checks": checks,
         "checkedAt": now_iso(),
     }
 
@@ -1074,8 +1146,9 @@ def wake_agent(agent_id, message=""):
         return {"ok": False, "error": f"agent_id 非法: {agent_id}"}
     if not _check_agent_workspace(agent_id):
         return {"ok": False, "error": f"{agent_id} 工作空间不存在，请先配置"}
-    if not _check_gateway_alive():
-        return {"ok": False, "error": "Gateway 未启动，请先运行 openclaw gateway start"}
+    gateway_ready = _check_gateway_alive()
+    if not gateway_ready:
+        log.warning("⚠️ Gateway 探测未通过，仍尝试发送唤醒指令")
 
     # agent_id 直接作为 runtime_id（openclaw agents list 中的注册名）
     runtime_id = agent_id
@@ -2338,19 +2411,7 @@ def dispatch_for_state(task_id, task, new_state, trigger="state-transition"):
     def _do_dispatch():
         try:
             if not _check_gateway_alive():
-                log.warning(f"⚠️ {task_id} 自动派发跳过: Gateway 未启动")
-                _update_task_scheduler(
-                    task_id,
-                    lambda t, s: s.update(
-                        {
-                            "lastDispatchAt": now_iso(),
-                            "lastDispatchStatus": "gateway-offline",
-                            "lastDispatchAgent": agent_id,
-                            "lastDispatchTrigger": trigger,
-                        }
-                    ),
-                )
-                return
+                log.warning(f"⚠️ {task_id} 自动派发前探测网关未通过，继续尝试派发")
             cmd = [
                 OPENCLAW_BIN,
                 "agent",
@@ -2620,6 +2681,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(read_json(DATA / f"morning_brief_{date_clean}.json", {}))
         elif p == "/api/remote-skills-list":
             self.send_json(get_remote_skills_list())
+        elif p == "/api/system-check":
+            self.send_json(get_system_check())
         elif p.startswith("/api/skill-content/"):
             # /api/skill-content/{agentId}/{skillName}
             parts = p.replace("/api/skill-content/", "").split("/", 1)
@@ -3015,7 +3078,7 @@ def main():
     global ALLOWED_ORIGIN
     ALLOWED_ORIGIN = args.cors
 
-    server = HTTPServer((args.host, args.port), Handler)
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
     log.info(f"三省六部看板启动 → http://{args.host}:{args.port}")
     print(f"   按 Ctrl+C 停止")
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import pathlib
+import shutil
 import urllib.error
 import urllib.request
 
@@ -55,6 +57,26 @@ def get(base: str, path: str) -> tuple[int, dict]:
         return resp.status, body
 
 
+def sync_dajin_local_skills(skills: list[str]) -> None:
+    root = pathlib.Path(__file__).resolve().parent.parent
+    hub = root / "skills_hub"
+    dajin_skills = (
+        pathlib.Path.home() / ".openclaw" / "agents" / "dajin" / "workspace" / "skills"
+    )
+    dajin_skills.mkdir(parents=True, exist_ok=True)
+
+    for skill_name in skills:
+        src = hub / skill_name / "SKILL.md"
+        if not src.exists():
+            print(f"[WARN] dajin:{skill_name} source missing: {src}")
+            continue
+        dst_dir = dajin_skills / skill_name
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst = dst_dir / "SKILL.md"
+        shutil.copyfile(src, dst)
+        print(f"[OK] dajin:{skill_name} -> local {dst}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default=DEFAULT_BASE)
@@ -73,6 +95,9 @@ def main() -> int:
     failures = 0
     for agent_id, skills in MAPPING.items():
         if known_agents and agent_id not in known_agents:
+            if agent_id == "dajin":
+                sync_dajin_local_skills(skills)
+                continue
             print(f"[SKIP] {agent_id}: not in dashboard agent-config")
             continue
         for skill_name in skills:

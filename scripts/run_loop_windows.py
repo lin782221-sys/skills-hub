@@ -4,7 +4,7 @@ Windows-friendly data refresh loop for Edict dashboard.
 
 Usage:
   python scripts/run_loop_windows.py
-  python scripts/run_loop_windows.py --interval 15 --scan-interval 120
+  python scripts/run_loop_windows.py --interval 30 --scan-interval 180
   python scripts/run_loop_windows.py --once
 """
 
@@ -129,12 +129,12 @@ def scheduler_scan(api_base: str, threshold_sec: int) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Edict data refresh loop (Windows)")
     parser.add_argument(
-        "--interval", type=int, default=15, help="Loop interval in seconds"
+        "--interval", type=int, default=30, help="Loop interval in seconds"
     )
     parser.add_argument(
         "--scan-interval",
         type=int,
-        default=120,
+        default=180,
         help="Scheduler scan interval in seconds",
     )
     parser.add_argument(

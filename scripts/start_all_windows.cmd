@@ -6,6 +6,8 @@ set PY=python
 set DRYRUN=0
 set GATEWAY_WAIT_SEC=60
 set DASHBOARD_WAIT_SEC=30
+set LOOP_INTERVAL_SEC=30
+set LOOP_SCAN_INTERVAL_SEC=180
 set OPEN_BROWSER=1
 set PRE_CLEAN=1
 
@@ -31,7 +33,7 @@ if %DRYRUN%==1 (
   echo [DRY-RUN] start "EDICT-DASHBOARD" cmd /k "cd /d "%ROOT_DIR%" ^& %PY% dashboard\server.py --port 7891"
   echo [DRY-RUN] wait for dashboard HTTP 200 on /api/live-status, max %DASHBOARD_WAIT_SEC% s
   if %OPEN_BROWSER%==1 echo [DRY-RUN] open browser: http://127.0.0.1:7891
-  echo [DRY-RUN] start "EDICT-LOOP" cmd /k "cd /d "%ROOT_DIR%" ^& %PY% scripts\run_loop_windows.py --interval 15 --scan-interval 120"
+  echo [DRY-RUN] start "EDICT-LOOP" cmd /k "cd /d "%ROOT_DIR%" ^& %PY% scripts\run_loop_windows.py --interval %LOOP_INTERVAL_SEC% --scan-interval %LOOP_SCAN_INTERVAL_SEC%"
   goto :eof
 )
 
@@ -64,7 +66,7 @@ if %OPEN_BROWSER%==1 (
   start "" "http://127.0.0.1:7891"
 )
 
-start "EDICT-LOOP" cmd /k "cd /d "%ROOT_DIR%" & %PY% scripts\run_loop_windows.py --interval 15 --scan-interval 120"
+start "EDICT-LOOP" cmd /k "cd /d "%ROOT_DIR%" & %PY% scripts\run_loop_windows.py --interval %LOOP_INTERVAL_SEC% --scan-interval %LOOP_SCAN_INTERVAL_SEC%"
 
 echo [Edict] Started:
 echo   - Gateway   : EDICT-GATEWAY
